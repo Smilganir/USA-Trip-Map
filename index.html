@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>USA Trip Photo Map</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+  <style>
+    :root { --card-bg: rgba(255,255,255,0.96); }
+    html,body { height:100%; margin:0; font-family:system-ui, Arial, sans-serif; }
+    #map { height:100%; }
+    .hover-card {
+      display:none; position:absolute; z-index:9999; pointer-events:none;
+      background:var(--card-bg); border:1px solid #ddd; border-radius:8px; padding:8px;
+      box-shadow:0 2px 8px rgba(0,0,0,.15);
+    }
+    .hover-card img { max-width:220px; height:auto; border-radius:6px; display:block; }
+    .photo-popup img { max-width:360px; height:auto; border-radius:8px; display:block; }
+    .muted { color:#666; font-size:12px; }
+    .banner {
+      position: fixed; z-index: 10000; left: 50%; transform: translateX(-50%);
+      top: 10px; background: var(--card-bg); border: 1px solid #ddd; padding: 6px 10px;
+      border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.15); font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="hoverCard" class="hover-card"></div>
+  <div id="msg" class="banner">Loading…</div>
+
+<script>
+/* ===== CONFIG ===== */
+const CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vS1i7tT6awYYNZ0u_VndfFU31GMRjEz8ZXmPhPdybDYx8yTsD-epLjat6Jcb4Wr8umzAb_IUz4A4aso/pub?output=csv";
+const COLS = {
+  lat:       ["Latitude","lat","Lat"],
+  lon:       ["Longitude","lon","Lng","Long"],
+  url:       ["CloudinaryURL","ImageURL","url"],
+  name:      ["ImageName","Name","Title"],
+  date:      ["Date"],
+  time:      ["Time"],
+  altitude:  ["Altitude","Alt","Alt_m"]
+};
+const POPUP_THUMB = "f_auto,q_80,w_400,c_limit,g_center";
+const HOVER_THUMB = "f_auto,q_75,w_220,c_limit,g_center";
+
+/* ===== Helpers ===== */
+function idxOf(header, names){
+  const lower = header.map(h => (h||"").toString().trim().toLowerCase());
+  for (const n of names) {
+    const i = lower.indexOf(n.toLowerCase());
+    if (i !== -1) return i;
+  }
+  return -1;
+}
+function transformCloudinary(u, t){
+  try {
+    if (!u || !u.includes("res.cloudinary.com") || !u.includes("/upload/")) return u || "";
+    return u.replace("/upload/", `/upload/${t}/`);
+  } catch { return u || ""; }
+}
+function escapeHtml(s){
+  return (s==null?"":String(s))
+    .replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")
+    .replaceAll('"',"&quot;").replaceAll("'","&#39;");
+}
+function setMsg(text, ok=true){
+  const el = document.getElementById('msg');
+  el.textContent = text;
+  el.style.background = ok ? "var(--card-bg)" : "rgba(255,235,238,0.98)";
+  el.style.borderColor = ok ? "#ddd" : "#b00020";
+}
+
+/* ===== Map + UI ===== */
+const map = L.map('map').setView([31.5, 34.8], 6);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+const hover = document.getElementById('hoverCard');
+function showHover(html, x, y){
+  hover.innerHTML = html;
+  hover.style.left = (x + 12) + "px";
+  hover.style.top  = (y + 12) + "px";
+  hover.style.display = "block";
+}
+function hideHover(){ hover.style.display = "none"; }
+
+/* ===== Load & render ===== */
+(async function(){
+  try {
+    // Force fresh CSV each visit
+    const res = await fetch(CSV_URL + "&cacheBust=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) throw new Error("Fetch failed: " + res.status);
+    const csv = await res.text();
+
+    Papa.parse(csv, {
+      skipEmptyLines: true,
+      complete: ({ data, errors }) => {
+        if (!data || data.length < 2) {
+          setMsg("No rows found in CSV.", false); return;
+        }
+        if (errors && errors.length) {
+          console.warn("CSV parse warnings:", errors);
+        }
+
+        const header = data[0].map(h => (h||"").toString().trim());
+        const iLat  = idxOf(header, COLS.lat);
+        const iLon  = idxOf(header, COLS.lon);
+        const iURL  = idxOf(header, COLS.url);
+        const iName = idxOf(header, COLS.name);
+        const iDate = idxOf(header, COLS.date);
+        const iTime = idxOf(header, COLS.time);
+        const iAlt  = idxOf(header, COLS.altitude);
+
+        if (iLat === -1 || iLon === -1) { setMsg("Missing Latitude/Longitude columns.", false); return; }
+        if (iURL === -1) { setMsg("Image URL column not found (CloudinaryURL/ImageURL). Points will render without images.", false); }
+
+        const bounds = [];
+        let placed = 0;
+
+        data.slice(1).forEach(row => {
+          const lat = parseFloat(row[iLat]);
+          const lon = parseFloat(row[iLon]);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+          const rawUrl = iURL !== -1 ? (row[iURL] || "").toString().trim() : "";
+          const imgUrl = rawUrl ? transformCloudinary(rawUrl, POPUP_THUMB) : "";
+          const name   = iName !== -1 ? row[iName] : "";
+          const date   = iDate !== -1 ? row[iDate] : "";
+          const time   = iTime !== -1 ? row[iTime] : "";
+          const alt    = iAlt  !== -1 ? row[iAlt]  : "";
+
+          const m = L.marker([lat, lon]).addTo(map);
+          bounds.push([lat, lon]); placed++;
+
+          const popup = `
+            <div class="photo-popup">
+              ${name ? `<div><strong>${escapeHtml(name)}</strong></div>` : ""}
+              ${(date||time) ? `<div class="muted">${escapeHtml(date)} ${escapeHtml(time)}</div>` : ""}
+              ${alt ? `<div class="muted">Alt: ${escapeHtml(alt)} m</div>` : ""}
+              ${imgUrl ? `<img src="${imgUrl}" alt="">` : ""}
+              <div class="muted">${lat.toFixed(5)}, ${lon.toFixed(5)}</div>
+            </div>`;
+          m.bindPopup(popup, { maxWidth: 380 });
+
+          const hoverUrl = rawUrl ? transformCloudinary(rawUrl, HOVER_THUMB) : "";
+          m.on('mouseover', (e) => {
+            if (!hoverUrl) return;
+            const pt = map.latLngToContainerPoint(e.latlng);
+            showHover(`<img src="${hoverUrl}" alt="">`, pt.x, pt.y);
+          });
+          m.on('mouseout', () => hideHover());
+        });
+
+        if (bounds.length) map.fitBounds(bounds, { padding: [30,30] });
+        setMsg(`Loaded ${placed} photos. Share this link with anyone.`);
+        setTimeout(() => document.getElementById('msg').style.display = 'none', 3000);
+      },
+      error: (err) => setMsg("CSV parse error: " + err, false)
+    });
+  } catch (e) {
+    console.error(e);
+    setMsg(e.message, false);
+  }
+})();
+</script>
+</body>
+</html>
